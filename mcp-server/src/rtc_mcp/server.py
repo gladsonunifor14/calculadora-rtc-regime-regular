@@ -22,6 +22,7 @@ from pydantic import Field
 from .client import CalculadoraError, Config, RtcClient
 from .comparador import Cenario, ErroComparacao, comparar
 from .auditoria import ErroAuditoria, auditar
+from .apuracao import Destinacao, ErroApuracao, apurar, ler_arquivos
 from .correcao import ErroCorrecao, diagnosticar
 
 try:  # SDK MCP 2.x
@@ -49,6 +50,7 @@ Regras de uso:
 - Erros por item (códigos REG-xxx e VSN-xxx) podem ser detalhados com as ferramentas descrever_erro_*.
 - diagnosticar_operacao lista os erros estruturados de uma operação, mesmo quando ela é rejeitada inteira.
 - auditar_nfe confere o IBS/CBS de uma NF-e/NFC-e (XSD, classificação, base, valores e totais).
+- apurar_creditos separa o IBS/CBS creditável, vedado e em revisão das notas de compra de um período.
 - comparar_regimes_simples_regular compara o IBS/CBS no Simples e no regime regular (só IBS/CBS).
 - gerar_danfse produz o PDF da NFS-e a partir do XML autorizado e devolve o caminho do arquivo gravado.
 """
@@ -79,6 +81,8 @@ SITUACOES_DANFSE = {"valida": 0, "substituida": 1, "cancelada": 2}
 
 # NCM que não existe: só classificações sem anexo de NCMs a aceitam.
 NCM_INEXISTENTE = "00000000"
+
+LIMITE_NOTAS_APURACAO = 500
 
 
 def _nome_padrao_danfse(xml: str) -> str:
@@ -567,6 +571,51 @@ def criar_servidor(cliente: RtcClient | None = None) -> Any:
         try:
             return {"dados": await auditar(rtc, xml), "metadados": {}}
         except ErroAuditoria as exc:
+            raise ToolError(str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Apuração de créditos das compras
+    # ------------------------------------------------------------------
+
+    @mcp.tool(annotations=LEITURA)
+    async def apurar_creditos(
+        cnpj: Annotated[str, Field(description="CNPJ (ou CPF) da empresa adquirente; notas para outra raiz de CNPJ ficam de fora")],
+        caminhos_xml: Annotated[
+            list[str] | None, Field(description="Arquivos .xml ou pastas com .xml na máquina do servidor MCP")
+        ] = None,
+        xmls: Annotated[list[str] | None, Field(description="XMLs das notas, como texto")] = None,
+        destinacoes: Annotated[
+            list[Destinacao] | None,
+            Field(description="Destinação das compras (geral, por nota ou por item). Sem ela, presume uso na atividade"),
+        ] = None,
+        periodo: Annotated[str | None, Field(pattern=r"^\d{4}-\d{2}$", description="Mês de apuração AAAA-MM")] = None,
+        auditar_notas: Annotated[
+            bool, Field(description="Audita cada nota; itens com erro na auditoria vão para revisão")
+        ] = False,
+    ) -> Resultado:
+        """Apura o crédito de IBS/CBS das NF-e/NFC-e de compra de um período.
+
+        Para cada item separa o IBS e a CBS destacados em creditável, vedado ou em revisão, pelos
+        indicadores de crédito do adquirente da tabela oficial de cClassTrib, pela destinação (uso ou
+        consumo pessoal é vedado, art. 47; combustível monofásico para revenda é vedado, art. 180), pelo
+        regime do fornecedor (Simples Nacional vai para revisão) e, se pedido, pela auditoria da nota.
+
+        Devolve as notas com os itens e os motivos, as notas desconsideradas (outro destinatário, fora do
+        período, repetidas), os totais destacado/creditável/vedado/em revisão e "creditosCompras" no formato
+        de entrada de comparar_regimes_simples_regular. Não confere a extinção do débito do fornecedor,
+        estornos, crédito presumido nem parcelamento de crédito de ativo imobilizado.
+        """
+        try:
+            textos = list(xmls or []) + ler_arquivos(caminhos_xml or [])
+        except ErroApuracao as exc:
+            raise ToolError(str(exc)) from exc
+        if not textos:
+            raise ToolError("Informe as notas em 'xmls' ou 'caminhos_xml'.")
+        if len(textos) > LIMITE_NOTAS_APURACAO:
+            raise ToolError(f"No máximo {LIMITE_NOTAS_APURACAO} notas por apuração.")
+        try:
+            return {"dados": await apurar(rtc, cnpj, textos, destinacoes, periodo, auditar_notas), "metadados": {}}
+        except ErroApuracao as exc:
             raise ToolError(str(exc)) from exc
 
     # ------------------------------------------------------------------

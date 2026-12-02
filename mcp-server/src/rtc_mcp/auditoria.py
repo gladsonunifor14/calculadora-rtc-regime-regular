@@ -107,6 +107,9 @@ def extrair(inf: ET.Element) -> dict[str, Any]:
         "municipio": _txt(ide, "cMunFG") or _txt(emit, "enderEmit/cMun"),
         "uf": _txt(emit, "enderEmit/UF"),
         "crt": _txt(emit, "CRT"),
+        "emitenteCnpj": _txt(emit, "CNPJ") or _txt(emit, "CPF"),
+        "emitenteNome": _txt(emit, "xNome"),
+        "destinatarioCnpj": _txt(inf.find("dest"), "CNPJ") or _txt(inf.find("dest"), "CPF"),
         "itens": [],
         "totalIBSCBS": None,
     }

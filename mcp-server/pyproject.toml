@@ -43,6 +43,7 @@ rtc-comparador = "rtc_mcp.agente_comparador:main"
 rtc-auditor = "rtc_mcp.agente_auditor:main"
 rtc-corretor = "rtc_mcp.agente_corretor:main"
 rtc-consultor = "rtc_mcp.agente_consultor:main"
+rtc-apurador = "rtc_mcp.agente_apurador:main"
 rtc-api = "rtc_api.app:main"
 
 [tool.hatch.build.targets.wheel]

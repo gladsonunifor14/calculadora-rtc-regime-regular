@@ -34,6 +34,7 @@ saída e explica a fundamentação, e os valores vêm sempre da calculadora ofic
 | `gerar_danfse` | gerador de DANFSe | Gera o DANFSe (PDF da NFS-e) a partir do XML, com situação e canhoto, e grava o arquivo |
 | `diagnosticar_operacao` | regime regular | Erros estruturados de uma operação, inclusive quando ela é rejeitada inteira (HTTP 422) |
 | `auditar_nfe` | regime regular | Audita o IBS/CBS de uma NF-e/NFC-e: XSD, classificação, base, reduções, valores e totais |
+| `apurar_creditos` | regime regular | Apura o crédito de IBS/CBS das NF-e de compra: creditável, vedado e em revisão, por item |
 | `comparar_regimes_simples_regular` | Simples + regime regular | Compara o IBS/CBS no Simples e no regime regular, com créditos |
 | `consultar_versoes` | todas | Versão das calculadoras e disponibilidade dos três serviços |
 
@@ -315,6 +316,47 @@ rtc-consultor "Como fica a venda de dispositivos médicos para hospital público
   fundamentação de memória, e também vão para revisão.
 - Não substitui parecer profissional para o caso concreto.
 
+## Agente apurador de créditos
+
+`rtc-apurador` lê as NF-e de compra de um período e apura o crédito de IBS/CBS da empresa: separa, item a item,
+o que é creditável, o que é vedado e o que precisa de revisão, e monta o total no formato `creditosCompras`
+que o comparador de regimes pede.
+
+```bash
+pip install -e ".[agente]"
+rtc-apurador compras/2027-03/ --cnpj 22.222.222/0001-22 --periodo 2027-03 \
+  --perfil "Restaurante; compra alimentos para preparo, produtos de limpeza e utensílios de cozinha"
+rtc-apurador nota1.xml nota2.xml --cnpj 22222222000122 --perfil "Supermercado" --auditar
+```
+
+O modelo só decide a **destinação** de cada item, que a nota não informa (insumo, revenda, ativo imobilizado,
+uso e consumo da atividade, uso e consumo pessoal ou indefinido), com justificativa a partir do perfil da
+empresa. Quem decide o crédito é a apuração determinística (`rtc_mcp.apuracao.apurar`, ou a ferramenta MCP
+`apurar_creditos`), nesta ordem:
+
+| Regra | Resultado |
+|---|---|
+| Item sem grupo IBSCBS | vedado (nada destacado) |
+| cClassTrib sem `indicaApropriacaoCreditoAdquirenteCbs/Ibs` na tabela oficial da data da nota (ex.: cesta básica com alíquota zero) | vedado para o tributo correspondente |
+| Uso ou consumo pessoal | vedado (LC 214/2025, art. 47, que remete ao art. 57) |
+| Combustível monofásico (CST 620) para revenda | vedado (art. 180); fora da revenda, em revisão (o valor gMono não é lido) |
+| Destinação indefinida, fornecedor do Simples Nacional (CRT 1, 2 ou 4) ou item com erro na auditoria da nota (`--auditar`) | em revisão |
+| Demais itens | creditável pelo vIBS e pelo vCBS destacados |
+
+- **Notas fora da apuração:** destinatário com outra raiz de CNPJ (a apuração é centralizada, então filiais
+  entram), nota fora do período, repetida (mesma chave), anterior a 2026 ou que não é NF-e/NFC-e.
+- **Números conferidos pelo código:** depois do parecer, o código refaz a apuração com as destinações
+  decididas. Vão para revisão humana (código 2): valor em revisão, perguntas ao usuário, uso pessoal sem
+  justificativa, item sem destinação e destinação ou observação sobre nota ou item que não existe ou com
+  situação diferente da apuração.
+- **Ressalvas que acompanham o resultado:** o crédito depende da extinção do débito do fornecedor (art. 47); o
+  estorno por perecimento, furto ou extravio (art. 47, § 6º), o crédito presumido, o crédito de ativo
+  imobilizado em parcelas e os ajustes por devolução não são calculados. Em 2026 (ano de teste) o resultado é
+  informativo.
+
+O total creditável sai também na linha `creditosCompras = {"ibs": ..., "cbs": ...}`, pronta para o cenário do
+`rtc-comparador` ou da ferramenta `comparar_regimes_simples_regular`.
+
 ## API HTTP comercial (`rtc-api`)
 
 Backend FastAPI que vende o acesso aos agentes e aos cálculos. Só responde a quem tem uma **chave de acesso
@@ -348,7 +390,8 @@ Também valem as variáveis das calculadoras (`RTC_REGIME_GERAL_URL` etc.).
 | `POST /v1/calculo/comparacao-regimes` | `calculo` | Comparação Simples x regime regular (sem IA) |
 | `POST /v1/calculo/auditoria-nfe` | `calculo` | Auditoria de NF-e (corpo `application/xml`, sem IA) |
 | `POST /v1/calculo/diagnostico-operacao` | `calculo` | Diagnóstico dos erros de uma operação (sem IA) |
-| `POST /v1/agentes/{classificador,comparador,auditor,corretor,consultor}` | `agentes` | Os cinco agentes de IA |
+| `POST /v1/calculo/apuracao-creditos` | `calculo` | Apuração dos créditos das NF-e de compra, com destinações informadas (sem IA) |
+| `POST /v1/agentes/{classificador,comparador,auditor,corretor,consultor,apurador}` | `agentes` | Os seis agentes de IA |
 | `GET /saude` | pública | Disponibilidade da API e das calculadoras |
 
 ### Venda e liberação das chaves
