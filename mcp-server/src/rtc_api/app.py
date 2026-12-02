@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, model_validator
 
+from rtc_mcp.apuracao import Destinacao
 from rtc_mcp.client import RtcClient
 from rtc_mcp.comparador import Cenario
 
@@ -165,6 +166,25 @@ class PedidoAuditor(BaseModel):
     contexto: str | None = Field(None, max_length=2000)
 
 
+MAX_NOTAS_APURACAO = 200
+
+
+class PedidoApuracao(BaseModel):
+    cnpj: str = Field(min_length=11, max_length=18, examples=["22.222.222/0001-22"], description="CNPJ da empresa adquirente")
+    xmls: list[str] = Field(min_length=1, max_length=MAX_NOTAS_APURACAO, description="XMLs das NF-e/NFC-e de compra")
+    periodo: str | None = Field(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$", examples=["2027-03"], description="Mês AAAA-MM")
+    auditarNotas: bool = Field(False, description="Audita cada nota; itens com erro vão para revisão")
+
+
+class PedidoApuracaoCalculo(PedidoApuracao):
+    destinacoes: list[Destinacao] = Field(default_factory=list, description="Destinação das compras (geral, por nota ou item)")
+
+
+class PedidoApurador(PedidoApuracao):
+    perfil: str = Field(min_length=10, max_length=2000, examples=[
+        "Restaurante; compra alimentos para preparo, produtos de limpeza e utensílios de cozinha."])
+
+
 class PedidoCorretor(BaseModel):
     operacao: dict[str, Any] = Field(description="Operação no formato de entrada da calculadora (regime regular)")
     contexto: str | None = Field(None, max_length=2000)
@@ -277,6 +297,7 @@ def _admin(chave: Chave, momento: datetime) -> dict[str, Any]:
 
 
 def executores_padrao() -> dict[str, Callable[..., Awaitable[Any]]]:
+    from rtc_mcp.agente_apurador import apurar_creditos
     from rtc_mcp.agente_auditor import auditar_nota
     from rtc_mcp.agente_comparador import comparar_regimes
     from rtc_mcp.agente_consultor import consultar
@@ -284,7 +305,7 @@ def executores_padrao() -> dict[str, Callable[..., Awaitable[Any]]]:
     from rtc_mcp.classificador import classificar
 
     return {"classificador": classificar, "comparador": comparar_regimes, "auditor": auditar_nota,
-            "corretor": corrigir, "consultor": consultar}
+            "corretor": corrigir, "consultor": consultar, "apurador": apurar_creditos}
 
 
 def _causa_transporte(exc: BaseException) -> bool:
@@ -301,6 +322,7 @@ def _traduzir(exc: Exception) -> ErroApi:
     import anthropic
 
     from rtc_mcp.agente_comparador import ErroAgente
+    from rtc_mcp.apuracao import ErroApuracao
     from rtc_mcp.auditoria import ErroAuditoria
     from rtc_mcp.comparador import ErroComparacao
     from rtc_mcp.correcao import ErroCorrecao
@@ -308,7 +330,7 @@ def _traduzir(exc: Exception) -> ErroApi:
     if _causa_transporte(exc):
         return ErroApi(503, "calculadora-indisponivel", "Calculadora indisponível",
                        "A calculadora oficial não respondeu. Tente novamente em instantes.")
-    if isinstance(exc, (ErroComparacao, ErroAuditoria, ErroCorrecao)):
+    if isinstance(exc, (ErroComparacao, ErroAuditoria, ErroCorrecao, ErroApuracao)):
         return ErroApi(422, "entrada-invalida", "Entrada inválida", str(exc))
     if isinstance(exc, anthropic.RateLimitError):
         return ErroApi(503, "ia-sobrecarregada", "Serviço de IA sobrecarregado", "Tente novamente em instantes.",
@@ -517,6 +539,16 @@ def criar_app(
 
         return await executar(request, chave, "calculo", lambda: diagnosticar(request.app.state.rtc, operacao))
 
+    @app.post("/v1/calculo/apuracao-creditos", tags=["Cálculo"], responses=RESPOSTAS_ERRO,
+              summary="Apura o crédito de IBS/CBS das NF-e de compra")
+    async def apuracao_creditos(request: Request, pedido: PedidoApuracaoCalculo, chave: Chave = Depends(autenticar)) -> dict[str, Any]:
+        """Separa o IBS/CBS das compras em creditável, vedado e em revisão (tabela oficial da cClassTrib, destinação,
+        fornecedor do Simples) e devolve os totais e `creditosCompras` no formato da comparação de regimes."""
+        from rtc_mcp.apuracao import apurar
+
+        return await executar(request, chave, "calculo", lambda: apurar(
+            request.app.state.rtc, pedido.cnpj, pedido.xmls, pedido.destinacoes, pedido.periodo, pedido.auditarNotas))
+
     # ------------------------------------------------------------ agentes
 
     @app.post("/v1/agentes/classificador", tags=["Agentes"], responses=RESPOSTAS_ERRO, summary="Classifica um item")
@@ -555,6 +587,24 @@ def criar_app(
     async def agente_consultor(request: Request, pedido: PedidoConsultor, chave: Chave = Depends(autenticar)) -> dict[str, Any]:
         """Responde sobre IBS/CBS citando a fundamentação legal oficial; as citações são conferidas."""
         r = await agente(request, chave, lambda: executor("consultor")(pedido.pergunta, data=pedido.data))
+        return r.model_dump(mode="json")
+
+    @app.post("/v1/agentes/apurador", tags=["Agentes"], responses=RESPOSTAS_ERRO, summary="Apura créditos das compras")
+    async def agente_apurador(request: Request, pedido: PedidoApurador, chave: Chave = Depends(autenticar)) -> dict[str, Any]:
+        """Decide a destinação de cada compra pelo perfil da empresa e apura o crédito de IBS/CBS do período;
+        os números são refeitos pelo código com as destinações decididas."""
+
+        async def rodar():
+            with tempfile.TemporaryDirectory(prefix="rtc-api-") as pasta:
+                caminhos = []
+                for n, xml in enumerate(pedido.xmls, start=1):
+                    arquivo = Path(pasta) / f"nota{n:03d}.xml"
+                    arquivo.write_text(xml, encoding="utf-8")
+                    caminhos.append(str(arquivo))
+                return await executor("apurador")(pedido.cnpj, caminhos, pedido.perfil, periodo=pedido.periodo,
+                                                  auditar_notas=pedido.auditarNotas)
+
+        r = await agente(request, chave, rodar)
         return r.model_dump(mode="json")
 
     # ------------------------------------------------------------ administração

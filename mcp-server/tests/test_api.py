@@ -51,11 +51,13 @@ def ambiente(tmp_path):
                 raise ambiente_estado["falha"]
             if nome == "auditor":
                 return Resultado({"agente": nome, "xml": Path(args[0]).read_text()})
+            if nome == "apurador":
+                return Resultado({"agente": nome, "xmls": [Path(c).read_text() for c in args[1]]})
             return Resultado({"agente": nome})
         return executar
 
     ambiente_estado: dict[str, Any] = {}
-    executores = {n: fake(n) for n in ("classificador", "comparador", "auditor", "corretor", "consultor")}
+    executores = {n: fake(n) for n in ("classificador", "comparador", "auditor", "corretor", "consultor", "apurador")}
     config = Configuracao(token_admin=ADMIN, pepper=PEPPER, banco=tmp_path / "api.db", docs_admin=False)
     app = criar_app(config, executores=executores, relogio=relogio)
     with TestClient(app) as cliente:
@@ -301,8 +303,15 @@ def test_rotas_dos_agentes_repassam_os_parametros(ambiente):
     assert r.json()["xml"] == "<NFe>conteudo da nota</NFe>"
     assert c.post("/v1/agentes/corretor", json={"operacao": {"itens": []}}, headers=chave).status_code == 200
     assert c.post("/v1/agentes/consultor", json={"pergunta": "Educação tem redução?", "data": "2027-01-01"}, headers=chave).status_code == 200
+    r = c.post("/v1/agentes/apurador", json={"cnpj": "22.222.222/0001-22", "xmls": ["<a/>", "<b/>"],
+                                              "perfil": "Restaurante que compra alimentos", "periodo": "2027-03"}, headers=chave)
+    assert r.json()["xmls"] == ["<a/>", "<b/>"]
     nomes = [n for n, _, _ in ambiente.chamadas]
-    assert nomes == ["classificador", "comparador", "auditor", "corretor", "consultor"]
+    assert nomes == ["classificador", "comparador", "auditor", "corretor", "consultor", "apurador"]
+    apurador = ambiente.chamadas[5]
+    assert apurador[1][0] == "22.222.222/0001-22" and apurador[1][2] == "Restaurante que compra alimentos"
+    assert apurador[2] == {"periodo": "2027-03", "auditar_notas": False}
+    assert not any(Path(x).exists() for x in apurador[1][1])
     assert ambiente.chamadas[0][2] == {"data": "2027-03-10", "ncm": None, "nbs": None, "contexto": "varejo"}
     # O arquivo temporário do auditor é apagado depois.
     assert not Path(ambiente.chamadas[2][1][0]).exists()
@@ -342,12 +351,18 @@ def test_rotas_de_calculo_com_a_calculadora(ambiente):
     r = c.post("/v1/calculo/diagnostico-operacao", json=operacao, headers=chave)
     assert r.status_code == 200 and r.json()["erros"][0]["codigo"] == "REG-011"
 
+    r = c.post("/v1/calculo/apuracao-creditos", json={"cnpj": "22222222000122", "xmls": [nfe],
+                                                       "destinacoes": [{"destinacao": "revenda"}]}, headers=chave)
+    assert r.status_code == 200 and r.json()["creditosCompras"] == {"ibs": 1.78, "cbs": 16.04}
+    r = c.post("/v1/calculo/apuracao-creditos", json={"cnpj": "123.456.789-0", "xmls": [nfe]}, headers=chave)
+    assert r.status_code == 422 and r.json()["type"].endswith("entrada-invalida")
+
     # Entrada inválida para a operação (2026, antes do Simples): 422 e a cota é estornada.
     cenario = {"data": "2026-06-15", "uf": "RS", "municipio": 4314902, "pIBSSN": 1.25, "pCBSSN": 2.75,
                "itens": [{"descricao": "x", "ncm": "48202000", "cst": "000", "cClassTrib": "000001", "valor": 10, "cAtivSN": "01"}]}
     r = c.post("/v1/calculo/comparacao-regimes", json=cenario, headers=chave)
     assert r.status_code == 422 and "a partir de 2027" in r.json()["detail"]
-    assert c.get("/v1/conta", headers=chave).json()["usoNoPeriodo"] == {"calculo": 2}
+    assert c.get("/v1/conta", headers=chave).json()["usoNoPeriodo"] == {"calculo": 3}  # 422 é estornado
 
 
 def test_calculadora_fora_do_ar_e_503(tmp_path):
