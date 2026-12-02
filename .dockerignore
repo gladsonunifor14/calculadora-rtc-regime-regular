@@ -1,0 +1,6 @@
+target/
+calculadora/
+mcp-server/
+**/.venv
+**/__pycache__
+.git

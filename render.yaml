@@ -1,0 +1,86 @@
+# Blueprint do Render: API comercial com os seis agentes + as duas calculadoras oficiais.
+#
+# - rtc-api: serviço web público (FastAPI). Chaves e pedidos num SQLite no disco persistente /data.
+# - rtc-calculadora-regime / rtc-calculadora-simples: serviços privados, só acessíveis pela rede interna.
+#
+# Segredos sem valor aqui (sync: false) são preenchidos no painel do Render. O token de administrador e o
+# pepper das chaves são gerados pelo Render: veja os valores em rtc-api > Environment.
+# Atenção: trocar RTC_API_PEPPER invalida todas as chaves já emitidas.
+projects:
+  - name: calculadora-rtc
+    environments:
+      - name: producao
+        services:
+          - type: web
+            name: rtc-api
+            runtime: docker
+            plan: starter
+            region: virginia
+            dockerfilePath: ./mcp-server/Dockerfile
+            dockerContext: ./mcp-server
+            healthCheckPath: /saude
+            autoDeployTrigger: commit
+            buildFilter:
+              paths:
+                - mcp-server/**
+            disk:
+              name: rtc-api-dados
+              mountPath: /data
+              sizeGB: 1
+            envVars:
+              - key: RTC_API_BANCO
+                value: /data/rtc-api.db
+              - key: RTC_API_ADMIN_TOKEN
+                generateValue: true
+              - key: RTC_API_PEPPER
+                generateValue: true
+              - key: ANTHROPIC_API_KEY
+                sync: false
+              - key: RTC_API_MP_WEBHOOK_SECRET
+                sync: false
+              - key: RTC_API_MP_ACCESS_TOKEN
+                sync: false
+              # 512 MB de memória: dois agentes ao mesmo tempo (cada um sobe um servidor MCP).
+              - key: RTC_API_AGENTES_SIMULTANEOS
+                value: "2"
+              - key: RTC_TIMEOUT
+                value: "60"
+              - key: REGIME_HOST
+                fromService:
+                  type: pserv
+                  name: rtc-calculadora-regime
+                  property: host
+              - key: SIMPLES_HOST
+                fromService:
+                  type: pserv
+                  name: rtc-calculadora-simples
+                  property: host
+
+          - type: pserv
+            name: rtc-calculadora-regime
+            runtime: docker
+            plan: starter
+            region: virginia
+            dockerfilePath: ./deploy/calculadora-regime.Dockerfile
+            dockerContext: .
+            autoDeployTrigger: commit
+            buildFilter:
+              paths:
+                - src/**
+                - flyway/**
+                - pom.xml
+                - deploy/calculadora-regime.Dockerfile
+
+          - type: pserv
+            name: rtc-calculadora-simples
+            runtime: docker
+            plan: starter
+            region: virginia
+            dockerfilePath: ./deploy/calculadora-simples.Dockerfile
+            dockerContext: .
+            autoDeployTrigger: commit
+            buildFilter:
+              paths:
+                - flyway/**
+                - pom.xml
+                - deploy/calculadora-simples.Dockerfile
