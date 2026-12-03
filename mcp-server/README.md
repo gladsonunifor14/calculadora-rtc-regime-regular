@@ -469,6 +469,24 @@ público.
 - **Produção:** rode atrás de um proxy com HTTPS. A página `/docs` carrega a interface do Swagger de
   `cdn.jsdelivr.net`. O SQLite atende uma instância; para várias, migre o banco para PostgreSQL.
 
+## Deploy no Render
+
+O `render.yaml` na raiz do repositório cria três serviços Docker no Render, num projeto `calculadora-rtc`:
+
+| Serviço | Tipo | Imagem |
+|---|---|---|
+| `rtc-api` | web (público) | `mcp-server/Dockerfile`: a API, os seis agentes e o servidor MCP; SQLite no disco `/data` |
+| `rtc-calculadora-regime` | privado | `deploy/calculadora-regime.Dockerfile`: banco gerado pelo Flyway no build |
+| `rtc-calculadora-simples` | privado | `deploy/calculadora-simples.Dockerfile`: código do repositório do Simples numa revisão fixa (`SIMPLES_REF`) e o mesmo banco |
+
+- A API acha as calculadoras pela rede privada (`REGIME_HOST`/`SIMPLES_HOST`). Elas não ficam expostas.
+- `RTC_API_ADMIN_TOKEN` e `RTC_API_PEPPER` são gerados pelo Render. `ANTHROPIC_API_KEY` e as variáveis do
+  Mercado Pago são preenchidas no painel (rtc-api > Environment).
+- Cada serviço cabe no plano `starter` (512 MB): as calculadoras rodam com heap limitado (cerca de 370 MB de uso
+  medido), e a API roda até dois agentes ao mesmo tempo.
+- Para atualizar a calculadora do Simples, troque `SIMPLES_REF` no Dockerfile dela.
+- O gerador de DANFSe não entra no deploy: nenhuma rota da API usa.
+
 ## Testes
 
 ```bash
